@@ -11,6 +11,21 @@
  * counts this run's persisted rows directly in Postgres, then times one live
  * keyword-mode structured search request.
  */
+if (process.argv.includes('--isolated')) {
+  // No .env or managed/model calls. --local-sql/--verify use loopback fixtures.
+  // --revision replays committed source against the identical test fixtures.
+  const { measureQueue, measureApi, verifyLocalSql } = require('../dist/workers/pipeline.test');
+  const index = process.argv.indexOf('--revision');
+  const revision = index < 0 ? undefined : process.argv[index + 1];
+  if (revision && !/^[a-f0-9]{7,40}$/i.test(revision)) throw new Error('Expected a commit hash');
+  const measurement = process.argv.includes('--verify') ? verifyLocalSql()
+    : process.argv.includes('--workers') ? measureQueue(revision, process.argv.includes('--local-sql'))
+    : process.argv.includes('--local-sql') ? measureApi(revision) : measureQueue(revision);
+  measurement.then(result => console.log(JSON.stringify(result, null, 2))).catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+} else {
 require('dotenv/config');
 const autocannon = require('autocannon');
 const { Client } = require('pg');
@@ -116,3 +131,4 @@ main().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
+}

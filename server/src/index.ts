@@ -12,7 +12,9 @@ import agentRoutes from './routes/agent';
 import { generalApiLimiter } from './middleware/rateLimiter';
 
 const app = express();
-app.set('trust proxy', 1);
+// Only the Nginx container may supply a client IP. Both production Compose
+// files reserve this address; direct callers' forwarded headers are ignored.
+app.set('trust proxy', ['172.30.250.3/32']);
 app.use(helmet());
 app.use(cors({
   origin: process.env.FRONTEND_URL || 'http://localhost:5173',
@@ -34,6 +36,14 @@ app.use('/api/v1', statsRoutes);
 app.use('/api/v1', agentRoutes);
 
 app.use((err: Error, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const type = (err as Error & { type?: string }).type;
+  if (type === 'entity.parse.failed' || type === 'entity.too.large') {
+    const status = type === 'entity.parse.failed' ? 400 : 413;
+    // Parser errors can contain the raw body in body, message and stack.
+    console.error('Request body rejected:', { type, status });
+    res.status(status).json({ error: status === 400 ? 'Invalid JSON payload' : 'Request payload too large' });
+    return;
+  }
   console.error('Unhandled error:', err);
   res.status(500).json({ error: 'Internal server error' });
 });

@@ -91,7 +91,8 @@ export async function generateSearchAnswer(
 export async function streamSearchAnswer(
   question: string,
   relevantLogs: any[],
-  onChunk: (text: string) => void
+  onChunk: (text: string) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const logContext = relevantLogs
     .map(log => `[${log.timestamp}] [${log.level}] [${log.service}] ${log.message}`)
@@ -106,13 +107,15 @@ export async function streamSearchAnswer(
       ],
       max_tokens: 3000,
       stream: true,
-    });
+    }, { signal });
 
     for await (const chunk of stream) {
+      signal?.throwIfAborted();
       const text = chunk.choices[0]?.delta?.content;
       if (text) onChunk(text);
     }
   } catch (err) {
+    if (signal?.aborted) throw err;
     console.error('Stream LLM error:', err);
     onChunk(
       `Found ${relevantLogs.length} relevant logs. ` +
@@ -124,7 +127,8 @@ export async function streamSearchAnswer(
 
 export async function generateStructuredAnswer(
   question: string,
-  relevantLogs: any[]
+  relevantLogs: any[],
+  signal?: AbortSignal,
 ): Promise<SearchAnswer> {
   const logContext = relevantLogs
     .map(log => `[${log.timestamp}] [${log.level}] [${log.service}] ${log.message}`)
@@ -155,7 +159,7 @@ Respond with ONLY a valid JSON object, no markdown, no explanation:
     const endLlmCall = startTiming('structured search: LLM call');
     const response = await chatModel.invoke([
       new HumanMessage(prompt),
-    ]);
+    ], { signal });
     endLlmCall();
 
     const rawText = extractTextFromResponse(response.content);
@@ -175,6 +179,7 @@ Respond with ONLY a valid JSON object, no markdown, no explanation:
     const validated = SearchAnswerSchema.parse(parsed);
     return validated;
   } catch (err) {
+    if (signal?.aborted) throw err;
     console.error('Structured answer error:', err);
     return {
       answer: `Found ${relevantLogs.length} relevant logs. Most recent: [${relevantLogs[0]?.level}] ${relevantLogs[0]?.message}.`,

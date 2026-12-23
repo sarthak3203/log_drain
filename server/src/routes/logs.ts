@@ -3,8 +3,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { apiKeyAuth } from "../middleware/apiKey";
 import { ingestionLimiter } from '../middleware/rateLimiter';
 import { query } from "../db";
-import { redis } from '../redis';
-import { LogInput } from "../types";
+import { pushQueueItems } from '../redis';
+import { normalizeLog } from '../utils/logInput';
 const router = Router();
 // POST /api/v1/logs
 // Accepts single log or array of logs
@@ -13,39 +13,24 @@ router.post("/logs", ingestionLimiter, apiKeyAuth, async (req, res) => {
   const project_id = req.project_id;
   const body = req.body;
   // Normalize: accept both single log and array
-  const logs: LogInput[] = Array.isArray(body) ? body : [body];
+  const logs: unknown[] = Array.isArray(body) ? body : [body];
   if (logs.length === 0) {
     return res.status(400).json({ error: "No logs provided" });
   }
   if (logs.length > 1000) {
     return res.status(400).json({ error: "Max 1000 logs per request" });
   }
-  // Validate
-  for (const log of logs) {
-    if (!log.message) {
-      return res
-        .status(400)
-        .json({ error: "Each log must have a message field" });
-    }
+  let entries: string[];
+  try {
+    entries = logs.map(log => JSON.stringify(normalizeLog(log, project_id!, uuidv4())));
+  } catch (error) {
+    return res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid log record' });
   }
   try {
     // Push to Redis buffer, don't wait for DB
     // Each log is JSON-stringified and pushed to a Redis list
     // The flush worker will pick these up every 2 seconds
-    const pipeline = redis.pipeline();
-    for (const log of logs) {
-      const entry = JSON.stringify({
-        ingestion_id: uuidv4(),
-        project_id,
-        level: log.level || "INFO",
-        message: log.message,
-        service: log.service || "unknown",
-        timestamp: log.timestamp || new Date().toISOString(),
-        metadata: log.metadata || {},
-      });
-      pipeline.rpush("log_buffer", entry);
-    }
-    await pipeline.exec();
+    await pushQueueItems('log_buffer', entries);
     // 202 = "Accepted for processing" (not yet completed)
     res.status(202).json({
       accepted: logs.length,

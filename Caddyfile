@@ -2,5 +2,8 @@
 # using dashes instead of dots (e.g. 34.123.45.67 becomes 34-123-45-67).
 
 13-233-126-133.nip.io {
-    reverse_proxy client:80
+    reverse_proxy client:80 {
+        # Replace untrusted incoming forwarding chains with the socket peer.
+        header_up X-Forwarded-For {remote_host}
+    }
 }

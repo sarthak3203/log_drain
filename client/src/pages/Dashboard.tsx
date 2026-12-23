@@ -11,6 +11,7 @@ import {
 } from "recharts";
 import { Search, AlertTriangle, Activity, Server } from "lucide-react";
 import { useSession } from '../context/SessionContext';
+import { consumeSearchStream } from '../utils/api';
 export default function Dashboard() {
   const { api } = useSession();
   const [logs, setLogs] = useState<any[]>([]);
@@ -40,27 +41,103 @@ export default function Dashboard() {
   const scrollToAnomalies = () => {
     anomaliesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
-  const loadData = useCallback(async () => {
-    try {
-      const params: Record<string, string> = {};
-      if (levelFilter) params.level = levelFilter;
-      if (serviceFilter) params.service = serviceFilter;
-      const [logsData, statsData, servicesData, alertsData] = await Promise.all([
-        api.getLogs(params),
-        api.getStats(24),
-        api.getServices(),
-        api.getAlerts(),
-      ]);
-      setLogs(logsData.logs || []);
-      setStats(statsData);
-      setServices(servicesData || []);
-      setAlerts(alertsData || []);
-    } catch (err) {
-      console.error("Failed to load data:", err);
-    } finally {
-      setLoading(false);
-    }
+  const searchController = useRef<AbortController | null>(null);
+  const initialReady = useRef({ logs: false, summary: false });
+  useEffect(() => {
+    initialReady.current = { logs: false, summary: false };
+    const previous = searchController.current;
+    const reset = window.setTimeout(() => {
+      if (searchController.current !== previous) return;
+      setSearching(false); setIsStreaming(false);
+      setSearchResult(null); setStructuredResult(null); setStreamingAnswer('');
+    }, 0);
+    return () => { clearTimeout(reset); searchController.current?.abort(); };
+  }, [api]);
+
+  // Filters affect only logs. Cleanup aborts the previous generation and every
+  // response checks its signal before updating state, even if a transport races.
+  useEffect(() => {
+    let current: AbortController | undefined;
+    let stopped = false;
+    const refresh = async () => {
+      if (current || stopped || document.hidden) return;
+      const request = new AbortController();
+      current = request;
+      try {
+        const params: Record<string, string> = {};
+        if (levelFilter) params.level = levelFilter;
+        if (serviceFilter) params.service = serviceFilter;
+        const data = await api.getLogs(params, request.signal);
+        if (!request.signal.aborted) setLogs(data.logs || []);
+      } catch (error) {
+        if (!request.signal.aborted) console.error('Failed to load logs:', error);
+      } finally {
+        current = undefined;
+        if (!request.signal.aborted) {
+          initialReady.current.logs = true;
+          if (initialReady.current.summary) setLoading(false);
+        }
+      }
+    };
+    const initial = window.setTimeout(() => void refresh(), 0);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const visibilityChanged = () => {
+      clearInterval(timer);
+      timer = undefined;
+      if (!document.hidden) {
+        void refresh();
+        timer = setInterval(() => void refresh(), 10000);
+      }
+    };
+    if (!document.hidden) timer = setInterval(() => void refresh(), 10000);
+    document.addEventListener('visibilitychange', visibilityChanged);
+    return () => {
+      stopped = true; clearTimeout(initial); clearInterval(timer); current?.abort();
+      document.removeEventListener('visibilitychange', visibilityChanged);
+    };
   }, [api, levelFilter, serviceFilter]);
+
+  useEffect(() => {
+    let current: AbortController | undefined;
+    let stopped = false;
+    const refresh = async () => {
+      if (current || stopped || document.hidden) return;
+      const request = new AbortController();
+      current = request;
+      try {
+        // allSettled keeps the cycle in flight until every request has finished.
+        const results = await Promise.allSettled([api.getStats(24, request.signal), api.getServices(request.signal), api.getAlerts(request.signal)]);
+        if (!request.signal.aborted) {
+          if (results[0].status === 'fulfilled') setStats(results[0].value);
+          if (results[1].status === 'fulfilled') setServices(results[1].value || []);
+          if (results[2].status === 'fulfilled') setAlerts(results[2].value || []);
+          if (results.some(result => result.status === 'rejected')) console.error('Dashboard summary refresh failed');
+        }
+      } finally {
+        current = undefined;
+        if (!request.signal.aborted) {
+          initialReady.current.summary = true;
+          if (initialReady.current.logs) setLoading(false);
+        }
+      }
+    };
+    const initial = window.setTimeout(() => void refresh(), 0);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const visibilityChanged = () => {
+      clearInterval(timer);
+      timer = undefined;
+      if (!document.hidden) {
+        void refresh();
+        timer = setInterval(() => void refresh(), 10000);
+      }
+    };
+    if (!document.hidden) timer = setInterval(() => void refresh(), 10000);
+    document.addEventListener('visibilitychange', visibilityChanged);
+    return () => {
+      stopped = true; clearTimeout(initial); clearInterval(timer); current?.abort();
+      document.removeEventListener('visibilitychange', visibilityChanged);
+    };
+  }, [api]);
   async function handleAgentQuery(e: FormEvent) {
     e.preventDefault();
     if (!agentQuestion.trim()) return;
@@ -79,6 +156,11 @@ export default function Dashboard() {
     e.preventDefault();
     if (!searchQuery.trim()) return;
 
+    searchController.current?.abort();
+    const controller = new AbortController();
+    searchController.current = controller;
+    const { signal } = controller;
+
     setSearching(true);
     setSearchResult(null);
     setStreamingAnswer('');
@@ -86,124 +168,67 @@ export default function Dashboard() {
     setStructuredResult(null);
 
     // Run structured search in background to get severity metadata
-    api.structuredSearch(searchQuery, { mode: searchMode })
-      .then(result => setStructuredResult(result))
-      .catch(err => console.error('Background structured search error:', err));
+    void api.structuredSearch(searchQuery, { mode: searchMode }, signal)
+      .then(result => { if (!signal.aborted) setStructuredResult(result); })
+      .catch(err => { if (!signal.aborted) console.error('Background structured search error:', err); });
+
+    const wordQueue: string[] = [];
+    let displayedText = '';
+    let animation: ReturnType<typeof setTimeout> | undefined;
+    let finishAnimation: (() => void) | undefined;
+    const stopAnimation = () => { clearTimeout(animation); animation = undefined; finishAnimation?.(); };
+    signal.addEventListener('abort', stopAnimation, { once: true });
+    const animate = () => {
+      if (signal.aborted) return;
+      const word = wordQueue.shift();
+      if (word === undefined) { animation = undefined; finishAnimation?.(); return; }
+      displayedText += word;
+      setStreamingAnswer(displayedText);
+      animation = setTimeout(animate, 80);
+    };
 
     try {
-      const response = await api.streamSearch(searchQuery, { mode: searchMode });
-
-      if (!response.ok) throw new Error('Search failed');
-
-      const reader = response.body!.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
+      const response = await api.streamSearch(searchQuery, { mode: searchMode }, signal);
       let receivedLogs: any[] = [];
       let receivedMode = searchMode;
-      
-      // Word queue for smooth animation
-      const wordQueue: string[] = [];
-      let displayedText = '';
-      let animating = false;
-
-      // Animator runs independently of the stream reader
-      const animateNextWord = () => {
-        if (wordQueue.length === 0) {
-          animating = false;
-          return;
+      await consumeSearchStream(response, (event, data: any) => {
+        if (event === 'logs') {
+          receivedLogs = data.logs;
+          receivedMode = data.mode;
+          setSearchResult({ logs: receivedLogs, mode: receivedMode, answer: '' });
+          setSearching(false);
+        } else if (event === 'chunk' && typeof data.text === 'string') {
+          wordQueue.push(...data.text.split(/(\s+)/));
+          if (animation === undefined) animate();
         }
-        const word = wordQueue.shift()!;
-        displayedText += word;
-        setStreamingAnswer(displayedText);
-        setTimeout(animateNextWord, 80);
-      };
-
-      const addToQueue = (text: string) => {
-        const words = text.split(/(\s+)/); // split but keep spaces
-        wordQueue.push(...words);
-        if (!animating) {
-          animating = true;
-          animateNextWord();
-        }
-      };
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          try {
-            const data = JSON.parse(line.slice(6));
-
-            if (data.logs !== undefined) {
-              receivedLogs = data.logs;
-              receivedMode = data.mode;
-              setSearchResult({
-                logs: data.logs,
-                mode: data.mode,
-                answer: '',
-              });
-              setSearching(false);
-            }
-
-            if (data.text !== undefined) {
-              addToQueue(data.text);
-            }
-
-            if (data.logs_searched !== undefined) {
-              // Wait for animation queue to drain before marking done
-              const waitForQueue = () => {
-                if (wordQueue.length > 0 || animating) {
-                  setTimeout(waitForQueue, 50);
-                } else {
-                  setIsStreaming(false);
-                  setSearchResult((prev: any) => ({
-                    ...prev,
-                    answer: displayedText,
-                    logs: receivedLogs,
-                    mode: receivedMode,
-                  }));
-                }
-              };
-              waitForQueue();
-            }
-          } catch {
-            // skip malformed lines
-          }
-        }
-      }
+      }, signal);
+      if (animation !== undefined) await new Promise<void>(resolve => { finishAnimation = resolve; if (signal.aborted) resolve(); });
+      if (!signal.aborted) setSearchResult({ answer: displayedText, logs: receivedLogs, mode: receivedMode });
     } catch (err) {
-      console.error('Stream search error:', err);
-      setSearching(false);
-      setIsStreaming(false);
+      if (!signal.aborted) console.error('Stream search error:', err);
+    } finally {
+      stopAnimation();
+      signal.removeEventListener('abort', stopAnimation);
+      if (!signal.aborted) { setSearching(false); setIsStreaming(false); }
     }
   }
-  const loadAlertRules = useCallback(async () => {
+  const loadAlertRules = useCallback(async (signal?: AbortSignal) => {
     try {
-      const data = await api.getAlertRules();
-      setAlertRules(data || []);
+      const data = await api.getAlertRules(signal);
+      if (!signal?.aborted) setAlertRules(data || []);
     } catch (err) {
-      console.error('Failed to load alert rules:', err);
+      if (!signal?.aborted) console.error('Failed to load alert rules:', err);
     }
   }, [api]);
 
   useEffect(() => {
-    const initialLoad = window.setTimeout(() => {
-      void loadData();
-      void loadAlertRules();
-    }, 0);
-    // Poll for new logs every 10 seconds
-    const interval = setInterval(() => void loadData(), 10000);
+    const controller = new AbortController();
+    const initialLoad = window.setTimeout(() => { void loadAlertRules(controller.signal); }, 0);
     return () => {
       window.clearTimeout(initialLoad);
-      clearInterval(interval);
+      controller.abort();
     };
-  }, [loadAlertRules, loadData]);
+  }, [loadAlertRules]);
 
   async function handleCreateAlertRule(e: FormEvent) {
     e.preventDefault();

@@ -37,7 +37,7 @@ The EC2 Compose stack runs schema migration, API, worker, dashboard, ML service,
 | Layer | Technology |
 | --- | --- |
 | Frontend | React 19, TypeScript, Vite, Tailwind CSS, Recharts |
-| Backend | Node.js 20, Express 5, TypeScript |
+| Backend | Node.js 22, Express 5, TypeScript |
 | AI | LangChain, LangGraph, OpenAI-compatible LLM and embeddings |
 | ML | Python 3.11, FastAPI, scikit-learn |
 | Data & deployment | Neon PostgreSQL, pgvector, Upstash Redis, Docker Compose, Caddy, AWS EC2 |
@@ -80,7 +80,7 @@ All project-data endpoints require `Authorization: Bearer <project-api-key>`.
 
 ## Run locally
 
-**Prerequisites:** Node.js 20+, Docker Compose, and an OpenAI-compatible API key.
+**Prerequisites:** Node.js 22.12+, Docker Compose, and an OpenAI-compatible API key.
 
 ```bash
 # Configure the API (set DATABASE_URL, GEMINI_API_KEY, and JWT_SECRET)

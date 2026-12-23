@@ -1,6 +1,55 @@
 import axios from 'axios';
 
-export const API_BASE_URL = (import.meta.env.VITE_API_URL || '/api/v1').replace(/\/+$/, '');
+export const API_BASE_URL = (import.meta.env?.VITE_API_URL || '/api/v1').replace(/\/+$/, '');
+
+// Read complete SSE events across arbitrary UTF8/network frame boundaries.
+// A successful HTTP response is complete only after the server's done event.
+export async function consumeSearchStream(
+  response: Response,
+  onEvent: (event: string, data: Record<string, unknown>) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error('Search failed');
+  }
+  if (!response.body) throw new Error('Search stream is unavailable');
+  const reader = response.body.getReader();
+  const abort = () => { void reader.cancel().catch(() => undefined); };
+  signal?.addEventListener('abort', abort, { once: true });
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let event = 'message';
+  let data: string[] = [];
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const frame = await reader.read();
+      signal?.throwIfAborted();
+      buffer += frame.done ? decoder.decode() : decoder.decode(frame.value, { stream: true });
+      let end: number;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, end).replace(/\r$/, '');
+        buffer = buffer.slice(end + 1);
+        if (line === '') {
+          if (data.length) {
+            const payload = JSON.parse(data.join('\n')) as Record<string, unknown>;
+            if (event === 'error') throw new Error(typeof payload.message === 'string' ? payload.message : 'Search failed');
+            onEvent(event, payload);
+            if (event === 'done') return;
+          }
+          event = 'message'; data = [];
+        } else if (line.startsWith('event:')) event = line.slice(6).replace(/^ /, '');
+        else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+      }
+      if (frame.done) throw new Error('Search stream ended before completion');
+    }
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
 
 export interface User {
   id: string;
@@ -188,9 +237,9 @@ export function createApiClient(credentials: ApiCredentials) {
       return data;
     },
 
-    async getLogs(params: Record<string, string> = {}) {
+    async getLogs(params: Record<string, string> = {}, signal?: AbortSignal) {
       const { data } = await axios.get(`${API_BASE_URL}/logs${toQuery(params)}`, {
-        headers: projectHeaders(),
+        headers: projectHeaders(), signal,
       });
       return data;
     },
@@ -203,16 +252,17 @@ export function createApiClient(credentials: ApiCredentials) {
       return data;
     },
 
-    async structuredSearch(query: string, params: Record<string, string> = {}) {
+    async structuredSearch(query: string, params: Record<string, string> = {}, signal?: AbortSignal) {
       const { data } = await axios.get(
         `${API_BASE_URL}/search/structured${toQuery({ q: query, ...params })}`,
-        { headers: projectHeaders() },
+        { headers: projectHeaders(), signal },
       );
       return data;
     },
 
-    async streamSearch(query: string, params: Record<string, string> = {}) {
+    async streamSearch(query: string, params: Record<string, string> = {}, signal?: AbortSignal) {
       return fetch(`${API_BASE_URL}/search/stream${toQuery({ q: query, ...params })}`, {
+        signal,
         headers: {
           ...projectHeaders(),
           Accept: 'text/event-stream',
@@ -229,30 +279,30 @@ export function createApiClient(credentials: ApiCredentials) {
       return data;
     },
 
-    async getStats(hours = 24) {
+    async getStats(hours = 24, signal?: AbortSignal) {
       const { data } = await axios.get(`${API_BASE_URL}/stats${toQuery({ hours })}`, {
-        headers: projectHeaders(),
+        headers: projectHeaders(), signal,
       });
       return data;
     },
 
-    async getServices() {
+    async getServices(signal?: AbortSignal) {
       const { data } = await axios.get(`${API_BASE_URL}/services`, {
-        headers: projectHeaders(),
+        headers: projectHeaders(), signal,
       });
       return data;
     },
 
-    async getAlerts() {
+    async getAlerts(signal?: AbortSignal) {
       const { data } = await axios.get<AlertEvent[]>(`${API_BASE_URL}/alerts`, {
-        headers: projectHeaders(),
+        headers: projectHeaders(), signal,
       });
       return data;
     },
 
-    async getAlertRules() {
+    async getAlertRules(signal?: AbortSignal) {
       const { data } = await axios.get<AlertRule[]>(`${API_BASE_URL}/alert-rules`, {
-        headers: projectHeaders(),
+        headers: projectHeaders(), signal,
       });
       return data;
     },

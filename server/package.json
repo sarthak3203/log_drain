@@ -9,7 +9,7 @@
     "start": "node dist/index.js",
     "worker": "ts-node-dev --respawn --transpile-only src/workers/index.ts",
     "load-test": "node scripts/load-test.js",
-    "test": "npm run build && node --test dist/utils/webhookUrl.test.js"
+    "test": "npm run build && node --test dist/utils/webhookUrl.test.js dist/workers/pipeline.test.js dist/workers/embeddingFailures.test.js dist/workers/usage.test.js dist/http.test.js"
   },
   "keywords": [],
   "author": "",

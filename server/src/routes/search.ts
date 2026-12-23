@@ -41,8 +41,12 @@ router.get('/search/stream', apiKeyAuth, async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', process.env.FRONTEND_URL || 'http://localhost:5173');
   res.flushHeaders();
 
+  const controller = new AbortController();
+  const disconnect = () => { if (!res.writableEnded) controller.abort(); };
+  res.on('close', disconnect);
+
   const sendEvent = (event: string, data: any) => {
-    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    if (!controller.signal.aborted && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
   try {
@@ -67,7 +71,8 @@ router.get('/search/stream', apiKeyAuth, async (req, res) => {
       service: service || undefined,
     });
 
-    const documents = await retriever.invoke(userQuery);
+    const documents = await retriever.invoke(userQuery, { signal: controller.signal });
+    controller.signal.throwIfAborted();
 
     if (documents.length === 0) {
       sendEvent('logs', { logs: [], mode });
@@ -91,14 +96,17 @@ router.get('/search/stream', apiKeyAuth, async (req, res) => {
 
     await streamSearchAnswer(userQuery, logs as any, (chunk: string) => {
       sendEvent('chunk', { text: chunk });
-    });
+    }, controller.signal);
 
     sendEvent('done', { logs_searched: logs.length });
     res.end();
   } catch (err) {
+    if (controller.signal.aborted) return;
     console.error('Stream search error:', err);
     sendEvent('error', { message: 'Search failed' });
     res.end();
+  } finally {
+    res.off('close', disconnect);
   }
 });
 
@@ -129,6 +137,9 @@ router.get('/search/structured', apiKeyAuth, async (req, res) => {
     return res.status(400).json({ error: 'Invalid to date' });
   }
 
+  const controller = new AbortController();
+  const disconnect = () => { if (!res.writableEnded) controller.abort(); };
+  res.on('close', disconnect);
   try {
     let semanticWeight = 0.6;
     let keywordWeight = 0.4;
@@ -151,7 +162,8 @@ router.get('/search/structured', apiKeyAuth, async (req, res) => {
       service: service || undefined,
     });
 
-    const documents = await retriever.invoke(userQuery);
+    const documents = await retriever.invoke(userQuery, { signal: controller.signal });
+    controller.signal.throwIfAborted();
 
     if (documents.length === 0) {
       return res.json({
@@ -180,7 +192,8 @@ router.get('/search/structured', apiKeyAuth, async (req, res) => {
       rrf_score: doc.metadata.rrf_score,
     }));
 
-    const structured = await generateStructuredAnswer(userQuery, logs);
+    const structured = await generateStructuredAnswer(userQuery, logs, controller.signal);
+    controller.signal.throwIfAborted();
 
     res.json({
       structured,
@@ -190,8 +203,11 @@ router.get('/search/structured', apiKeyAuth, async (req, res) => {
       logs_searched: logs.length,
     });
   } catch (err) {
+    if (controller.signal.aborted) return;
     console.error('Structured search error:', err);
     res.status(500).json({ error: 'Structured search failed' });
+  } finally {
+    res.off('close', disconnect);
   }
 });
 
